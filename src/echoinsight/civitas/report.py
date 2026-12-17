@@ -94,11 +94,15 @@ def _finding(index, finding, records, documents, features):
                      for c in finding["checks"])
     if checks:
         checks = f'<details><summary>Checks ({len(finding["checks"])})</summary><ul>{checks}</ul></details>'
-    return f"""<article>
+    parent = finding.get("parent_id")
+    link = f'<a href="#{_html(parent)}">Follow-up to {_html(parent)}</a>' if parent else ""
+    operator = _html(finding.get("operator", ""))
+    decision = _html(finding.get("decision", "")) if released else ""
+    return f"""<article id="{_html(finding['id'])}">
 <div class="row"><span class="label">Finding {index:02} · {_html(finding['id'])}</span>
 <span class="badge {state.lower()}">{state}</span></div>
-<h2>{_html(title)}</h2><small>{_html(source_label)}</small><p class="question">{_html(finding['question'])}</p>
-<p>{_html(claim)}</p>{table}
+<h2>{_html(title)}</h2><small>{_html(source_label)} · {operator} {link}</small><p class="question">{_html(finding['question'])}</p>
+<p>{_html(claim)}</p>{table}<small>{decision}</small>
 <p class="next"><strong>Next step</strong> {_html(action)}</p>
 <small>{_html(" · ".join(names))}</small>
 {_sources(visible, records, documents)}{checks}</article>"""
@@ -137,7 +141,9 @@ def render(manifest: dict, records: list[dict], catalog: list[dict],
     topics = "".join(f'<li><strong>{_html(f["name"].replace("_", " "))}</strong> '
                      f'{_html(f.get("description", ""))}<small>{len(f.get("support", []))} '
                      f'supporting records · {_html(f["id"])}</small></li>' for f in catalog)
-    model = manifest.get("model") or "No remote model"
+    model = manifest.get("model") or "Unspecified model"
+    mode = _html(manifest.get("mode", ""))
+    quality = f"{manifest.get('gaps', 0)} feature gaps · {manifest.get('facts', 0)} typed facts"
     totals = " &nbsp; / &nbsp; ".join(
         f'{len(values):,} {label}{"s" if len(values) != 1 else ""}'
         for values, label in ((docs, "document"), (records, "record"),
@@ -148,8 +154,8 @@ def render(manifest: dict, records: list[dict], catalog: list[dict],
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'">
 <title>EchoInsight · Evidence brief</title><style>{_CSS}</style></head>
-<body><header><div class="row"><strong>EchoInsight</strong><span class="label">Civitas · {_html(manifest['status'])}</span></div>
-<h1>Evidence brief</h1><p>{totals}</p></header>
+<body><header><div class="row"><strong>EchoInsight</strong><span class="label">Civitas · {mode} · {_html(manifest['status'])}</span></div>
+<h1>Evidence brief</h1><p>{totals}</p><p>{_html(quality)}</p></header>
 <main>{"".join(parts)}<aside><h2>Run details</h2>
 <small>{_html(manifest['run_id'])} · {_html(manifest['provider'])} · {_html(model)}</small>
 <details open><summary>Documents ({len(docs)})</summary><ul>{files}</ul></details>
