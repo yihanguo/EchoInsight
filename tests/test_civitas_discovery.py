@@ -2,6 +2,12 @@
 
 import json
 import unittest
+from contextlib import ExitStack
+from unittest.mock import patch
+
+from echoinsight.classify_agent import ClassifyAgent
+from echoinsight.master_agent import MasterAgent
+from echoinsight.validation_agent import ValidationAgent
 
 from echoinsight.civitas.discovery import discover
 
@@ -48,31 +54,64 @@ class DiscoveryTests(unittest.TestCase):
     def emit(self, event, **fields):
         self.events.append((event, fields))
 
-    def test_local_is_deterministic_and_evidence_is_exact(self):
-        rows = [record(1, "Higher home sales volume, offset by lower selling prices."),
-                record(2, "The factory-built units are ready.")]
-        result = discover(rows, None, self.emit)
-        self.assertEqual(result, discover(rows, None, self.emit))
-        self.assertEqual(result["mode"], "literal")
-        self.assertIn("higher_home_sales_volume", {f["name"] for f in result["catalog"]})
-        self.assertIn("lower_selling_prices", {f["name"] for f in result["catalog"]})
-        self.assertIn("factory_built_units", {f["name"] for f in result["catalog"]})
+    def test_actual_v2_methods_drive_document_profile(self):
+        model = ScriptedModel()
+        hooks = [(MasterAgent, "extract_initial_features"), (MasterAgent, "dedupe_features"),
+                 (MasterAgent, "route_review"), (MasterAgent, "generate_dynamic_features"),
+                 (ClassifyAgent, "classify_one"), (ValidationAgent, "validate")]
+        with ExitStack() as ctx:
+            spies = [ctx.enter_context(patch.object(owner, name, autospec=True,
+                     side_effect=getattr(owner, name))) for owner, name in hooks]
+            result = discover(self.rows, model, self.emit, max_features=2)
+            for spy in spies:
+                spy.assert_called()
+        self.assertEqual(len(result["catalog"]), 2)
+        self.assertEqual(len(result["sample_map"]), 4)
         for decision in result["decisions"]:
             self.assertIsNone(decision["score"])
+            self.assertTrue(decision["revision"] and decision["definition_version"])
             if decision["relevant"]:
-                row = next(r for r in rows if r["id"] == decision["record_id"])
+                row = next(r for r in self.rows if r["id"] == decision["record_id"])
                 self.assertEqual(row["text"][decision["start"]:decision["end"]],
                                  decision["evidence_span"])
-        self.assertNotIn("selling prices", json.dumps(self.events))
 
-    def test_stratified_sample_and_local_expansion(self):
-        rows = [record(1, "Lower volume"), record(2, "Utilities"), record(3, "Repairs", "b")]
-        result = discover(rows, None, self.emit, sample_size=2)
-        self.assertEqual(result["sample"], ["r1", "r3"])
-        self.assertEqual(result["catalog"][-1]["name"], "utilities")
-        self.assertEqual(result["catalog"][-1]["origin"], "dynamic")
-        self.assertEqual(len(result["decisions"]), 9)
-        self.assertEqual(result["gaps"], [])
+    def test_stratified_sample_is_seeded_and_ignores_hidden_labels(self):
+        rows = [record(i, "PDF submitted", "a" if i < 5 else "b") for i in range(10)]
+        one, two = ScriptedModel(), ScriptedModel()
+        old = discover(rows, one, self.emit, sample_size=2, seed=19)
+        new = discover([dict(r, hidden_answer="changed") for r in rows], two, self.emit,
+                       sample_size=2, seed=19)
+        self.assertEqual(one.calls, two.calls)
+        self.assertEqual(old["sample"], new["sample"])
+        self.assertEqual({r["doc_id"] for r in rows if r["id"] in old["sample"]}, {"a", "b"})
+
+    def test_conflicting_definitions_keep_separate_lineage(self):
+        class Conflict(ScriptedModel):
+            def generate(self, stage, instruction, payload):
+                raw = super().generate(stage, instruction, payload)
+                if stage == "discovery.propose":
+                    original = raw["features"][0]
+                    raw["features"].extend([original, dict(original, exclude="Alternative scope")])
+                return raw
+
+        result = discover(self.rows[:3], Conflict(), self.emit, max_features=3)
+        self.assertEqual(len(result["catalog"]), 1)
+        self.assertTrue(any(c["status"] == "held" and c["reason"] == "name_collision"
+                            for c in result["candidates"]))
+        self.assertTrue(all("raw" in c for c in result["candidates"]))
+
+    def test_empty_or_factually_unconfirmed_candidate_is_never_fabricated(self):
+        class Empty(ScriptedModel):
+            def generate(self, stage, instruction, payload):
+                if stage == "discovery.classify":
+                    return {"decisions": []}
+                if stage == "discovery.expand":
+                    return {"features": []}
+                return super().generate(stage, instruction, payload)
+
+        result = discover(self.rows, Empty(), self.emit)
+        self.assertEqual(result["catalog"], [])
+        self.assertEqual(result["candidates"][0]["reason"], "unconfirmed_support")
 
     def test_late_feature_backfills_earlier_rows_and_rechecks_at_limit(self):
         model = ScriptedModel()
@@ -147,10 +186,31 @@ class DiscoveryTests(unittest.TestCase):
             self.assertLessEqual(sum(len(r["text"]) for r in payload["records"]), 6000)
             self.assertLessEqual(len(payload["records"]), 4)
 
+    def test_two_repairs_and_final_check_with_zero_remaining_budget(self):
+        class TwoGaps(ScriptedModel):
+            def generate(self, stage, instruction, payload):
+                if stage == "discovery.validate":
+                    topic = {1: "missing", 2: "damage"}.get(len(payload["features"]), "")
+                    return {"checks": [{"record_id": "r1", "covered": not topic, "missing_quote": topic}]}
+                raw = super().generate(stage, instruction, payload)
+                if stage == "discovery.expand":
+                    quote = payload["missing_quote"]
+                    raw["features"][0].update(name=quote, description="About " + quote,
+                        support=[{"record_id": "r1", "quote": quote}])
+                return raw
+
+        result = discover([record(1, "PDF missing damage")], TwoGaps(), self.emit, max_features=3)
+        self.assertEqual([f["name"] for f in result["catalog"]], ["pdf", "missing", "damage"])
+        self.assertFalse(result["gaps"])
+        self.assertEqual([e["covered"] for kind, e in self.events if kind == "discovery.validate"],
+                         [False, False, True])
+
     def test_invalid_input_and_provider_error(self):
-        self.assertEqual(discover([], None, self.emit)["catalog"], [])
+        self.assertEqual(discover([], ScriptedModel(), self.emit)["catalog"], [])
+        with self.assertRaisesRegex(ValueError, "configured model"):
+            discover(self.rows, None, self.emit)
         with self.assertRaises(ValueError):
-            discover(self.rows + [self.rows[0]], None, self.emit)
+            discover(self.rows + [self.rows[0]], ScriptedModel(), self.emit)
 
         class Failed:
             def generate(self, *args):
