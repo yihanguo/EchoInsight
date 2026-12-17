@@ -1,0 +1,5 @@
+# Python 3.10+ for the Civitas PDF runner. Tesseract is optional for scans.
+pdfplumber>=0.11.5,<0.12
+requests>=2.31,<3
+# Synthetic PDFs for the offline regression suite
+reportlab>=4.0,<5
