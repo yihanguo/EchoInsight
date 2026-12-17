@@ -1,6 +1,7 @@
 """Single-turn, tool-free JSON model calls. Each stage validates its own business schema."""
 from __future__ import annotations
 
+from email.utils import parsedate_to_datetime
 import hashlib
 import http.client
 import json
@@ -22,8 +23,25 @@ _LEGACY = {
     "https://open.bigmodel.cn/api/paas/v4": "BIGMODEL_API_KEY",
     "https://ark.cn-beijing.volces.com/api/v3": "ARK_API_KEY",
 }
-PROVIDERS = ("local", *_DIRECT, "legacy")
+PROVIDERS = (*_DIRECT, "legacy")
 _MAX_BYTES = 4 * 1024 * 1024
+_MAX_ATTEMPTS = 2
+_MAX_RETRY_WAIT = 60
+
+
+class ProviderError(RuntimeError):
+    """A printable transport error. Never include raw provider message bodies."""
+
+    def __init__(self, provider, status, key_env):
+        self.provider, self.status, self.key_env = provider, status, key_env
+        hint = ""
+        if status in ("http_401", "http_403"):
+            hint = f". Check {key_env} and the model access granted to this key"
+        elif status in ("http_400", "http_404", "http_422"):
+            hint = ". Check the model ID, endpoint and supported JSON settings"
+        elif status == "http_429":
+            hint = ". Check provider quota and rate limits"
+        super().__init__(f"{provider} request failed ({status}){hint}")
 
 
 def _env(name):
@@ -35,10 +53,6 @@ def _env(name):
 
 def make_model(provider: str, model_id: str | None, emit):
     """Select one route explicitly. Legacy model IDs are registry aliases."""
-    if provider == "local":
-        if model_id:
-            raise ValueError("Select a remote provider to use a model ID")
-        return None
     profile = {}
     if provider == "legacy":
         config = Path(__file__).resolve().parents[3] / "config" / "model_registry.json"
@@ -62,7 +76,8 @@ def make_model(provider: str, model_id: str | None, emit):
             endpoint = base + "/chat/completions"
     else:
         raise ValueError(f"Select a provider from {PROVIDERS}")
-    _env(key_env)  # Validate before starting work. Never store the key in run metadata.
+    if not model_id.strip() or model_id.strip() == _env(key_env):
+        raise ValueError("Set a valid model ID separately from the API key")
     return _Model(provider, model_id, endpoint, key_env, profile, emit)
 
 
@@ -112,7 +127,9 @@ def _text(provider, body):
         if body["stop_reason"] in ("refusal", "max_tokens", "tool_use"):
             raise _Blocked({"refusal": "refused", "max_tokens": "incomplete",
                             "tool_use": "unexpected_action"}[body["stop_reason"]])
-        block, = body["content"]
+        if any(b["type"] not in ("text", "thinking", "redacted_thinking") for b in body["content"]):
+            raise _Blocked("unexpected_action")
+        block, = [b for b in body["content"] if b["type"] == "text"]
         if (body.get("role", "assistant") != "assistant"
                 or body["stop_reason"] != "end_turn" or block["type"] != "text"):
             raise ValueError()
@@ -141,9 +158,24 @@ def _post(endpoint, data, headers, timeout):
     try:
         connection.request("POST", url.path, data, headers)
         reply = connection.getresponse()
-        return reply.status, reply.read(_MAX_BYTES + 1) if reply.status == 200 else b""
+        if reply.status == 200:
+            return reply.status, reply.read(_MAX_BYTES + 1)
+        transient = reply.status == 429 or 500 <= reply.status <= 599
+        return reply.status, reply.getheader("Retry-After") if transient else None
     finally:
         connection.close()
+
+
+def _delay(hint):
+    """Respect delta-seconds and HTTP dates. Ignore malformed headers."""
+    if isinstance(hint, str):
+        try:
+            if hint.isascii() and hint.isdigit():
+                return max(1, int(hint))
+            return max(1, parsedate_to_datetime(hint).timestamp() - time.time())
+        except (ValueError, TypeError, OSError, OverflowError):
+            pass
+    return 2
 
 
 class _Model:
@@ -151,6 +183,7 @@ class _Model:
         self.provider, self.model_id = provider, model_id
         self.endpoint, self.key_env = endpoint, key_env
         self.profile, self.emit = profile, emit
+        self.output_limit = 4096 if provider == "legacy" else 8192
         self.next_call = 0.0
 
     def _body(self, instruction, payload):
@@ -161,7 +194,7 @@ class _Model:
         user = {"role": "user", "content": _json(payload)}
         messages = [{"role": "system", "content": system}, user]
         if self.provider in ("openai", "grok"):
-            body = dict(model=self.model_id, store=False, max_output_tokens=4096)
+            body = dict(model=self.model_id, store=False, max_output_tokens=self.output_limit)
             if self.provider == "openai":
                 body.update(instructions=system, input="JSON data:\n" + user["content"],
                             text={"format": {"type": "json_object"}})
@@ -169,8 +202,8 @@ class _Model:
                 body["input"] = messages
             return body
         if self.provider == "anthropic":
-            return dict(model=self.model_id, system=system, max_tokens=4096, messages=[user])
-        body = dict(model=self.model_id, messages=messages, max_tokens=4096)
+            return dict(model=self.model_id, system=system, max_tokens=self.output_limit, messages=[user])
+        body = dict(model=self.model_id, messages=messages, max_tokens=self.output_limit)
         if self.provider != "legacy":
             body["response_format"] = {"type": "json_object"}
         if self.provider == "deepseek" or self.profile.get("disable_thinking"):
@@ -187,22 +220,41 @@ class _Model:
             headers.update({"x-api-key": key, "anthropic-version": "2023-06-01"})
         else:
             headers["Authorization"] = "Bearer " + key
-        if self.profile:
-            time.sleep(max(0, self.next_call - time.monotonic()))
-            self.next_call = time.monotonic() + max(
-                self.profile["request_delay"], 60 / self.profile["rpm"]
-            )
-
+        timeout = self.profile.get("timeout", 90)
+        deadline = time.monotonic() + timeout + _MAX_RETRY_WAIT
+        mode = "prompt_json" if self.provider in ("anthropic", "grok", "legacy") else "json_object"
         meta = dict(provider=self.provider, model=self.model_id, stage=stage,
+                    output_limit=self.output_limit, output_mode=mode,
                     request_sha256=hashlib.sha256(self.endpoint.encode() + b"\0" + data).hexdigest())
+        for attempt in range(1, _MAX_ATTEMPTS + 1):
+            if self.profile:
+                time.sleep(max(0, self.next_call - time.monotonic()))
+                self.next_call = time.monotonic() + max(
+                    self.profile["request_delay"], 60 / self.profile["rpm"]
+                )
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ProviderError(self.provider, "timeout", self.key_env)
+            result, delay, status = self._attempt(data, headers, min(timeout, remaining),
+                                                  dict(meta, attempt=attempt))
+            if result is not None:
+                return result
+            if (attempt == _MAX_ATTEMPTS or delay is None or delay > _MAX_RETRY_WAIT
+                    or time.monotonic() + delay >= deadline):
+                raise ProviderError(self.provider, status, self.key_env)
+            self.emit("model.retry", **meta, attempt=attempt, status=status, delay_seconds=delay)
+            time.sleep(delay)
+
+    def _attempt(self, data, headers, timeout, meta):
         self.emit("model.request", **meta)
         start = time.monotonic()
         status = "transport_error"
         try:
-            code, raw = _post(self.endpoint, data, headers, self.profile.get("timeout", 90))
+            code, raw = _post(self.endpoint, data, headers, timeout)
             if code != 200:
                 status = f"http_{code}"
-                raise ValueError()
+                delay = _delay(raw) if code == 429 or 500 <= code <= 599 else None
+                return None, delay, status
             status = "invalid_envelope"
             if len(raw) > _MAX_BYTES:
                 raise ValueError()
@@ -216,7 +268,7 @@ class _Model:
             result = _parse(text)
             meta["output_sha256"] = hashlib.sha256(_json(result).encode()).hexdigest()
             status = "ok"
-            return result
+            return result, None, status
         except TimeoutError:
             status = "timeout"
         except _Blocked as stop:
@@ -228,4 +280,4 @@ class _Model:
         finally:
             self.emit("model.response", **meta, status=status,
                       elapsed_ms=round((time.monotonic() - start) * 1000))
-        raise RuntimeError(f"{self.provider} request failed ({status})")
+        return None, None, status
