@@ -3,7 +3,7 @@ import io
 import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from echoinsight.civitas import providers
 
@@ -63,6 +63,8 @@ class ProviderTests(unittest.TestCase):
                 self.assertEqual((method, target), ("POST", path))
                 request = json.loads(data)
                 self.assertEqual(request["model"], model.model_id)
+                self.assertEqual(request.get("max_output_tokens", request.get("max_tokens")),
+                                 4096 if provider == "legacy" else 8192)
                 self.assertNotIn("tools", request)
                 if provider == "anthropic":
                     self.assertEqual(headers["x-api-key"], "dummy-credential")
@@ -116,7 +118,10 @@ class ProviderTests(unittest.TestCase):
         self.assertNotIn("private-text", repr(self.events))
 
     def test_configuration_fails_closed(self):
-        self.assertIsNone(self.model("local", None))
+        self.assertNotIn("local", providers.PROVIDERS)
+        for name in ("local", "session", "replay"):
+            with self.assertRaises(ValueError):
+                self.model(name, None)
         self.assertEqual(self.model("openai", None).model_id, "profile-model")
         self.assertEqual(self.model("legacy", "glm-bigmodel").key_env, "BIGMODEL_API_KEY")
         self.assertEqual(self.model("legacy", "glm-4.7-volcengine").key_env, "ARK_API_KEY")
@@ -126,3 +131,47 @@ class ProviderTests(unittest.TestCase):
             with self.subTest(provider=provider), self.assertRaises(ValueError):
                 self.model(provider)
         self.https.assert_not_called()
+
+    @patch.object(providers.time, "sleep")
+    def test_rate_limit_retries_identical_request_and_accounts_each_attempt(self, sleep):
+        limited = Mock(status=429)
+        limited.getheader.return_value = "3"
+        ok = io.BytesIO(json.dumps(envelope("openai", '{"features":[]}')).encode())
+        ok.status = 200
+        self.client.getresponse.side_effect = [limited, ok]
+        result = self.model("openai").generate("discovery", "prompt", {})
+        self.assertEqual(result, {"features": []})
+        sleep.assert_called_once_with(3)
+        self.assertEqual([e for e, _ in self.events],
+                         ["model.request", "model.response", "model.retry",
+                          "model.request", "model.response"])
+        self.assertEqual([(d["attempt"], d["status"]) for e, d in self.events
+                          if e == "model.response"], [(1, "http_429"), (2, "ok")])
+        self.assertEqual(len({d["request_sha256"] for e, d in self.events}), 1)
+        self.assertEqual(self.client.request.call_args_list[0], self.client.request.call_args_list[1])
+        limited.read.assert_not_called()
+
+    @patch.object(providers.time, "sleep")
+    def test_exhaustion_long_retry_after_and_credentials(self, sleep):
+        for status, wait, attempts in [(503, "invalid", 2), (429, "3600", 1), (401, None, 1)]:
+            self.client.reset_mock()
+            response = Mock(status=status)
+            response.getheader.return_value = wait
+            self.client.getresponse.return_value = response
+            with self.assertRaises(providers.ProviderError) as err:
+                self.model("qwen").generate("planner", "prompt", {})
+            self.assertEqual(self.client.request.call_count, attempts)
+            self.assertEqual(err.exception.status, f"http_{status}")
+            self.assertNotIn("dummy-credential", str(err.exception))
+            if status == 401:
+                self.assertIn("DASHSCOPE_API_KEY", str(err.exception))
+        sleep.assert_called_once_with(2)
+
+    def test_anthropic_ignores_thinking_and_rejects_tool_blocks(self):
+        body = envelope("anthropic", '{"ok":true}')
+        body["content"].insert(0, {"type": "thinking", "thinking": "private"})
+        self.assertEqual(self.run_call(self.model("anthropic"), body), {"ok": True})
+        self.assertNotIn("private", str(self.events))
+        body["content"].append({"type": "tool_use"})
+        with self.assertRaisesRegex(providers.ProviderError, "unexpected_action"):
+            self.run_call(self.model("anthropic"), body)
